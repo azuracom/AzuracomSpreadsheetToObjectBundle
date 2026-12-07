@@ -3,35 +3,20 @@
 namespace Azuracom\SpreadsheetToObjectBundle\Event;
 
 use Azuracom\SpreadsheetToObjectBundle\CellType\CellTypeInterface;
-use Symfony\Contracts\EventDispatcher\Event;
+use Azuracom\SpreadsheetToObjectBundle\Spreadsheet\HandlerInterface;
 
-class SetValueEvent extends Event
+/**
+ * Event dispatched for one cell during setDataValues(): handler and data (as SetValuesEvent), plus the cell and its value.
+ */
+class SetValueEvent extends SetValuesEvent
 {
-
     public function __construct(
+        HandlerInterface $handler,
+        mixed $data,
         private CellTypeInterface $cellType,
-        private mixed $data,
         private mixed $value
-    ) {}
-
-    /**
-     * Get the value of data
-     */
-    public function getData(): mixed
-    {
-        return $this->data;
-    }
-
-    /**
-     * Set the value of data
-     *
-     * @return  self
-     */
-    public function setData(mixed $data): static
-    {
-        $this->data = $data;
-
-        return $this;
+    ) {
+        parent::__construct($handler, $data);
     }
 
     /**
@@ -51,7 +36,7 @@ class SetValueEvent extends Event
     }
 
     /**
-     * Set the value of value
+     * Set the value of value (PRE_SET_VALUE: replaces the value written on the data)
      *
      * @return  self
      */

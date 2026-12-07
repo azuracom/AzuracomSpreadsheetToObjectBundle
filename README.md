@@ -934,6 +934,46 @@ class ProductController extends AbstractController
 ```
 
 
+### All or nothing write (atomic mode) and write order (priority)
+
+By default `setDataValues()` writes the cells one by one: when a cell has an error (transformation error, cell
+constraint, not editable value), the cells before it are already written on the object. It is a problem when a
+setter has side effects, for instance a Sylius `OrderItem::setUnitPrice()` that recalculates the order totals: a
+rejected row has still changed the order.
+
+With `setAtomic(true)`, `setDataValues()` runs in two phases: every cell is read, transformed and validated first,
+then the values are written only if no cell has an error. A rejected row leaves the object untouched (no setter is
+called, `POST_SET_VALUE` / `POST_SET_VALUES` events and object validation are skipped).
+
+The `priority` option sets the write order: highest first, like Symfony event listeners (default `0`, cells with the
+same priority keep their declaration order). It only changes the writes, not the columns nor the export order.
+
+```php
+$handler = $this->factory->create()
+    ->setAtomic(true)
+    //written first: setProduct() also copies the product name
+    ->add('product', EntityCell::class, ['class' => Product::class, 'property' => 'reference', 'priority' => 10])
+    ->add('productName', TextCell::class)
+    ->add('unitPrice', MoneyCell::class)
+    //written last, once the price is set
+    ->add('quantity', IntegerCell::class, [
+        'priority' => -10,
+        'setter' => fn (OrderItem $item, ?int $quantity) => $this->quantityModifier->modify($item, $quantity),
+    ]);
+```
+
+Notes:
+
+- In atomic mode, all the old values are read before the first write: a cell compares the file value to the object
+  as it was before `setDataValues()`, not to a value changed by the setter of another cell. Use
+  `has_changed_callback` to force a write (e.g. `fn ($new) => null !== $new`).
+- Object validation (constraints of the class) runs after the write: atomic mode does not cover it.
+- A setter that throws while writing (e.g. a type error) is reported as an error, but the values written before it
+  stay: atomic mode covers what can be checked before writing.
+- `PRE_SET_VALUE` / `POST_SET_VALUE` events give the cell (`getCellType()`) and its value (`getValue()`, and
+  `setValue()` to replace it in `PRE_SET_VALUE`), in addition to the handler and the data.
+
+
 ### Use with sylius attribute
 
 1. Create column Type
@@ -1123,3 +1163,14 @@ class ImportProductHandler extends AbstractSpreadsheetHandler implements Service
 }
 
 ```
+
+## Tests
+
+```console
+composer install
+vendor/bin/phpunit
+```
+
+One test class per cell type (`tests/Unit/CellType`, read from a sheet into an object and write from an object
+into a sheet) and for the handler (`tests/Unit/Spreadsheet`: keys, setters, errors, events, export, atomic mode,
+priority).

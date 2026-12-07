@@ -120,6 +120,9 @@ abstract class AbstractCell implements CellTypeInterface
             // This can be defined for each cell or globally on the Handler with setUseCalculatedValue method
             // Cell configuration will have priority over global configuration
             'use_calculated_value' => null,
+            // Order of the writes in setDataValues(), highest first (cells with the same priority keep their declaration order).
+            // Useful when a setter has side effects on other values: give it a low priority to run it last.
+            'priority' => 0,
         ]);
 
         //validation
@@ -141,6 +144,7 @@ abstract class AbstractCell implements CellTypeInterface
         $resolver->setAllowedTypes('column_comment', ['null', 'string']);
         $resolver->setAllowedTypes('column_comment_width', ['null', 'int']);
         $resolver->setAllowedTypes('cell_callback', ['null', 'callable']);
+        $resolver->setAllowedTypes('priority', 'int');
 
         //normalize option
         $resolver->setNormalizer('setter', function (Options $options, $value) {
@@ -170,7 +174,7 @@ abstract class AbstractCell implements CellTypeInterface
         });
 
         $resolver->setNormalizer('column', function (Options $options, $value) {
-            if (is_int($value) || preg_match('/^\d+$/', $value)) {
+            if (is_int($value) || (is_string($value) && preg_match('/^\d+$/', $value))) {
                 return Coordinate::stringFromColumnIndex((int) $value);
             }
 

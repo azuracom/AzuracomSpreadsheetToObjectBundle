@@ -41,6 +41,8 @@ class Handler implements \Iterator, HandlerInterface
 
     protected bool $autoReset = true;
 
+    protected bool $atomic = false;
+
     /** @var Error[] */
     protected array $errors = [];
 
@@ -243,90 +245,33 @@ class Handler implements \Iterator, HandlerInterface
             $data = $event->getData();
         }
 
-        //first assign all values
-        foreach ($this->cellTypes as $type) {
-            //check if the conf is ok for the current data object and setter is required
-            if (!$type->isDataMapped($data, $key) || ($type->getOption('setter') === false)) {
-                continue;
+        //only cells mapped to the current data object with a setter, highest priority first
+        $types = array_filter(
+            $this->getCellTypesByPriority(),
+            fn (CellTypeInterface $type): bool => $type->isDataMapped($data, $key) && $type->getOption('setter') !== false
+        );
+
+        if ($this->atomic) {
+            //atomic mode: nothing is written if any cell has an error, post set values and object validation are skipped
+            if (!$this->setAtomicDataValues($data, $types)) {
+                return $this;
             }
-
-            $column = $type->getColumn();
-            $columnLabel = $type->getOption('label');
-            $labelTranslationDomain = $type->getOption('label_translation_domain');
-        
-            $row = $this->getTypeRow($type);
-
-            //try to catch transformer exception            
-            try {
-
-                $newValue = $type->getValue();
-                if ($this->dispatcher->hasListeners(Events::PRE_SET_VALUE)) {
-                    $event = new PreSetValueEvent($this, $data, $newValue);
-                    $this->dispatcher->dispatch($event, Events::PRE_SET_VALUE);
-                    $newValue = $event->getValue();
-                }
-
-                $oldValue = $type->getDataValue($data, false);
-                $constraints = $type->getOption('constraints', []);
-
-                if (
-                    $type->hasChanged($newValue, $oldValue) || // If value has changed
-                    // if any constraints check the value even if not changes to ensure data from file is valid (e.g.: if notBlankConstraint , initial value is null new value is null, but value is not valid because notBlank)
-                    !empty($constraints) 
-                ) {
-                    //validate conf contraints
-                    $valueErrors = $this->validator->validate($newValue, $type->getOption('constraints'));
-                    foreach ($valueErrors as $error) {
-                        $message = $this->translator->trans("azuracom_spreadsheet_to_object.row_handler.error_at_column", [
-                            '%row%' => $row,
-                            '%column%' => $column,
-                            '%column_label%' => $labelTranslationDomain ? $this->translator->trans($columnLabel, [], $labelTranslationDomain) : $columnLabel,
-                            '%error%' => $error->getMessage()
-                        ]);
-
-                        $this->errors[] = new Error($message, $error->getCode(), $row, $column);
-                    }
-
-                    if ($type->dataCanBeUpdated($data, $newValue, $oldValue)) {
-                        $type->setDataValue($data, $newValue);
-
+        } else {
+            foreach ($types as $type) {
+                $prepared = $this->prepareDataValue($data, $type);
+                if ($prepared['write']) {
+                    $changeLabel = $this->trackChanges ? $this->getChangeLabel($data, $type) : null;
+                    if ($this->writeDataValue($data, $type, $prepared['new'])) {
                         //reset old value
-                        if (count($valueErrors)) {
-                            $type->setDataValue($data, $oldValue);
+                        if (!$prepared['valid']) {
+                            $this->writeDataValue($data, $type, $prepared['old']);
                         } elseif ($this->trackChanges) {
-                            $oldStringValue = $type->getDataValue($data, true);
-                            $newStringValue = $type->getValue(null);
-                            $this->changes[$type->getLabel()] = "'$oldStringValue' => '$newStringValue'";
+                            $this->changes[$type->getLabel()] = $changeLabel;
                         }
-                    } elseif ($type->getOption('allow_update_error')) {
-                        $message = $this->translator->trans("azuracom_spreadsheet_to_object.row_handler.value_not_editable", [
-                            '%row%' => $row,
-                            '%column%' => $column,
-                            '%column_label%' => $columnLabel,
-                        ]);
-
-                        $this->errors[] = new Error($message, self::NOT_EDITABLE_CODE, $row, $column);
                     }
                 }
-            } catch (\Exception $e) {
-                //transformation exception try to translate error
-                $error = $e instanceof TransformationFailedException ?
-                    $this->translator->trans($e->getMessage(), $e->getInvalidMessageParameters()) :
-                    $e->getMessage();
 
-                $message = $this->translator->trans("azuracom_spreadsheet_to_object.row_handler.error_at_column", [
-                    '%row%' => $row,
-                    '%column%' => $column,
-                    '%column_label%' => $columnLabel,
-                    '%error%' => $error
-                ]);
-
-                $this->errors[] = new Error($message, $type->getOption('transformation_error_code'), $row, $column);
-            }
-
-            if ($this->dispatcher->hasListeners(Events::POST_SET_VALUE)) {
-                $event = new PostSetValueEvent($this, $data, $newValue);
-                $this->dispatcher->dispatch($event, Events::POST_SET_VALUE);
+                $this->dispatchPostSetValue($data, $type, $prepared['new']);
             }
         }
 
@@ -376,6 +321,196 @@ class Handler implements \Iterator, HandlerInterface
         }
 
         return $this;
+    }
+
+    /**
+     * Two phases write: every cell is read and validated first, then values are written only if no cell has an error.
+     *
+     * Old values are all read before the first write: a setter with side effects on another cell (e.g. a product
+     * setter that also sets a name) does not change what the other cell compares to. Use the "priority" option to
+     * order the writes, and "has_changed_callback" to force a write.
+     *
+     * A setter that throws during the write phase (e.g. a type error) is reported as an error, but the values written
+     * before it stay written: atomicity covers what can be checked before writing.
+     *
+     * @param CellTypeInterface[] $types mapped cells, sorted by priority
+     *
+     * @return bool false if a cell has an error (data left untouched)
+     */
+    protected function setAtomicDataValues(mixed &$data, array $types): bool
+    {
+        $errorCount = count($this->errors);
+
+        $preparedValues = [];
+        foreach ($types as $type) {
+            $preparedValues[] = [$type, $this->prepareDataValue($data, $type)];
+        }
+
+        if (count($this->errors) > $errorCount) {
+            return false;
+        }
+
+        foreach ($preparedValues as [$type, $prepared]) {
+            if ($prepared['write']) {
+                $changeLabel = $this->trackChanges ? $this->getChangeLabel($data, $type) : null;
+                if ($this->writeDataValue($data, $type, $prepared['new']) && $this->trackChanges) {
+                    $this->changes[$type->getLabel()] = $changeLabel;
+                }
+            }
+
+            $this->dispatchPostSetValue($data, $type, $prepared['new']);
+        }
+
+        return true;
+    }
+
+    /**
+     * Reads, transforms and validates the value of one cell, without writing it. Errors are added to the handler.
+     *
+     * @return array{new: mixed, old: mixed, write: bool, valid: bool} write: value must be written,
+     *                                                                   valid: no constraint error on the value
+     */
+    protected function prepareDataValue(mixed $data, CellTypeInterface $type): array
+    {
+        $column = $type->getColumn();
+        $columnLabel = $type->getOption('label');
+        $labelTranslationDomain = $type->getOption('label_translation_domain');
+        $row = $this->getTypeRow($type);
+        $newValue = null;
+        $oldValue = null;
+
+        //try to catch transformer exception
+        try {
+            $newValue = $type->getValue();
+            if ($this->dispatcher->hasListeners(Events::PRE_SET_VALUE)) {
+                $event = new PreSetValueEvent($this, $data, $type, $newValue);
+                $this->dispatcher->dispatch($event, Events::PRE_SET_VALUE);
+                $newValue = $event->getValue();
+            }
+
+            $oldValue = $type->getDataValue($data, false);
+            $constraints = $type->getOption('constraints', []);
+
+            if (
+                !$type->hasChanged($newValue, $oldValue) &&
+                // if any constraints check the value even if not changes to ensure data from file is valid (e.g.: if notBlankConstraint , initial value is null new value is null, but value is not valid because notBlank)
+                empty($constraints)
+            ) {
+                return ['new' => $newValue, 'old' => $oldValue, 'write' => false, 'valid' => true];
+            }
+
+            //validate conf contraints
+            $valueErrors = $this->validator->validate($newValue, $constraints);
+            foreach ($valueErrors as $error) {
+                $message = $this->translator->trans("azuracom_spreadsheet_to_object.row_handler.error_at_column", [
+                    '%row%' => $row,
+                    '%column%' => $column,
+                    '%column_label%' => $labelTranslationDomain ? $this->translator->trans($columnLabel, [], $labelTranslationDomain) : $columnLabel,
+                    '%error%' => $error->getMessage()
+                ]);
+
+                $this->errors[] = new Error($message, $error->getCode(), $row, $column);
+            }
+
+            if ($type->dataCanBeUpdated($data, $newValue, $oldValue)) {
+                return ['new' => $newValue, 'old' => $oldValue, 'write' => true, 'valid' => count($valueErrors) === 0];
+            }
+
+            if ($type->getOption('allow_update_error')) {
+                $message = $this->translator->trans("azuracom_spreadsheet_to_object.row_handler.value_not_editable", [
+                    '%row%' => $row,
+                    '%column%' => $column,
+                    '%column_label%' => $columnLabel,
+                ]);
+
+                $this->errors[] = new Error($message, self::NOT_EDITABLE_CODE, $row, $column);
+            }
+
+            return ['new' => $newValue, 'old' => $oldValue, 'write' => false, 'valid' => count($valueErrors) === 0];
+        } catch (\Exception $e) {
+            $this->addExceptionError($type, $e);
+
+            return ['new' => $newValue, 'old' => $oldValue, 'write' => false, 'valid' => false];
+        }
+    }
+
+    /**
+     * Calls the setter of the cell; an exception (e.g. type error converted by the PropertyAccessor) becomes an error.
+     *
+     * @return bool false if the setter failed
+     */
+    protected function writeDataValue(mixed &$data, CellTypeInterface $type, mixed $value): bool
+    {
+        try {
+            $type->setDataValue($data, $value);
+
+            return true;
+        } catch (\Exception $e) {
+            $this->addExceptionError($type, $e);
+
+            return false;
+        }
+    }
+
+    protected function addExceptionError(CellTypeInterface $type, \Exception $e): void
+    {
+        $row = $this->getTypeRow($type);
+        $column = $type->getColumn();
+
+        //transformation exception try to translate error
+        $error = $e instanceof TransformationFailedException ?
+            $this->translator->trans($e->getMessage(), $e->getInvalidMessageParameters()) :
+            $e->getMessage();
+
+        $message = $this->translator->trans("azuracom_spreadsheet_to_object.row_handler.error_at_column", [
+            '%row%' => $row,
+            '%column%' => $column,
+            '%column_label%' => $type->getOption('label'),
+            '%error%' => $error
+        ]);
+
+        $this->errors[] = new Error($message, $type->getOption('transformation_error_code'), $row, $column);
+    }
+
+    /**
+     * Change label for trackChanges, to call before the value is written: "'old value' => 'value in file'".
+     */
+    protected function getChangeLabel(mixed $data, CellTypeInterface $type): string
+    {
+        try {
+            $oldStringValue = $type->getDataValue($data, true);
+        } catch (\Exception) {
+            //the change label must never block the write
+            $oldStringValue = '';
+        }
+        $newStringValue = $type->getValue(null);
+
+        return "'$oldStringValue' => '$newStringValue'";
+    }
+
+    protected function dispatchPostSetValue(mixed $data, CellTypeInterface $type, mixed $newValue): void
+    {
+        if ($this->dispatcher->hasListeners(Events::POST_SET_VALUE)) {
+            $event = new PostSetValueEvent($this, $data, $type, $newValue);
+            $this->dispatcher->dispatch($event, Events::POST_SET_VALUE);
+        }
+    }
+
+    /**
+     * Cells sorted by "priority" option, highest first (same convention as Symfony event listeners). Cells with the
+     * same priority keep their declaration order.
+     *
+     * @return CellTypeInterface[]
+     */
+    public function getCellTypesByPriority(): array
+    {
+        $types = array_values($this->cellTypes);
+        usort(
+            $types,
+            static fn (CellTypeInterface $a, CellTypeInterface $b): int => $b->getOption('priority', 0) <=> $a->getOption('priority', 0)
+        );
+
+        return $types;
     }
 
     public function getCellTypes(): array
@@ -518,6 +653,27 @@ class Handler implements \Iterator, HandlerInterface
     public function setAutoReset(bool $autoReset): static
     {
         $this->autoReset = $autoReset;
+
+        return $this;
+    }
+
+    /**
+     * Get the value of atomic
+     */
+    public function getAtomic(): bool
+    {
+        return $this->atomic;
+    }
+
+    /**
+     * Atomic mode: setDataValues() writes nothing if any cell has an error (transformation, cell constraint,
+     * not editable value)
+     *
+     * @return  self
+     */
+    public function setAtomic(bool $atomic): static
+    {
+        $this->atomic = $atomic;
 
         return $this;
     }

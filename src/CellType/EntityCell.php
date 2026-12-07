@@ -51,7 +51,8 @@ class EntityCell extends AbstractCell
             $options['find_arguments'],
             $options['query_builder'],
             $options['create_if_not_found'],
-            $options['create_callback']
+            $options['create_callback'],
+            $this->em
         );
         $transformer->setCellType($this);
 

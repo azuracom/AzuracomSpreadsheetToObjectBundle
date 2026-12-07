@@ -3,7 +3,7 @@
 namespace Azuracom\SpreadsheetToObjectBundle\Event;
 
 
-class PreSetValueEvent extends SetValuesEvent
+class PreSetValueEvent extends SetValueEvent
 {
 
 }

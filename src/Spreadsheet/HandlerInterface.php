@@ -32,6 +32,8 @@ interface HandlerInterface
     public function resetErrors(): static;
     public function getAutoReset(): bool;
     public function setAutoReset(bool $autoReset): static;
+    public function getAtomic(): bool;
+    public function setAtomic(bool $atomic): static;
     public function getLastColumn(): ?string;
     public function getUseCalculatedValue(): bool;
     public function setUseCalculatedValue(bool $useCalculatedValue): static;

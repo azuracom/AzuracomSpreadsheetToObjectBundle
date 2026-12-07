@@ -2,7 +2,7 @@
 
 namespace Azuracom\SpreadsheetToObjectBundle\Event;
 
-class PostSetValueEvent extends SetValuesEvent
+class PostSetValueEvent extends SetValueEvent
 {
 
 }

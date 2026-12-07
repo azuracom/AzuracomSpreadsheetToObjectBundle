@@ -3,6 +3,7 @@
 namespace Azuracom\SpreadsheetToObjectBundle\DataTransformer;
 
 use Azuracom\SpreadsheetToObjectBundle\CellType\CellTypeInterface;
+use Doctrine\ORM\EntityManagerInterface;
 use Doctrine\ORM\EntityRepository;
 use Symfony\Component\Form\DataTransformerInterface;
 use Symfony\Component\Form\Exception\TransformationFailedException;
@@ -24,8 +25,13 @@ class EntityTransformer implements DataTransformerInterface
         private array $findArguments = [],
         ?callable $queryBuilderCallback = null,
         private bool $createIfNotFound = false,
-        ?callable $createCallback = null
+        ?callable $createCallback = null,
+        private ?EntityManagerInterface $entityManager = null,
     ) {
+        if ($createIfNotFound && null === $entityManager) {
+            throw new \LogicException('The entity manager is required to create entities not found ("createIfNotFound").');
+        }
+
         if ($findCallback) {
             $this->findCallback = \Closure::fromCallable($findCallback);
         }
@@ -91,7 +97,10 @@ class EntityTransformer implements DataTransformerInterface
             } else {
                 $className = $this->repository->getClassName();
                 $result = new $className();
-                $result->{"set" . $this->property}($value);
+                // a callable property can't be written: the create callback sets the value
+                if (is_string($this->property)) {
+                    $result->{"set" . $this->property}($value);
+                }
                 if ($this->createCallback) {
                     $createResult = call_user_func_array($this->createCallback, [$result, $value, $this]);
                     if ($createResult === false) {
@@ -102,7 +111,7 @@ class EntityTransformer implements DataTransformerInterface
                 }
 
                 // Add to items to avoid multiple creation if the same value appears multiple times in the spreadsheet
-                $this->repository->getEntityManager()->persist($result);
+                $this->entityManager->persist($result);
                 $this->items[self::toKey($value)] = $result;
             }
         }
